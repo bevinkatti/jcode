@@ -351,6 +351,7 @@ const API_VERSION: &str = "2023-06-01";
 
 /// Maximum number of retries for transient errors
 const MAX_RETRIES: u32 = 3;
+const MAX_RATE_LIMIT_RETRIES: u32 = 1;
 
 /// Base delay for exponential backoff (in milliseconds)
 const RETRY_BASE_DELAY_MS: u64 = 1000;
@@ -1535,6 +1536,7 @@ async fn run_stream_with_retries(
     let mut last_error = None;
     let mut next_retry_delay = None;
     let mut attempted_forced_refresh = false;
+    let mut rate_limit_retries: u32 = 0;
     let original_model = model_name.clone();
     let mut model_name = model_name;
     // Track every model id we have already attempted so a retired/renamed
@@ -1549,6 +1551,28 @@ async fn run_stream_with_retries(
                 RETRY_BASE_DELAY_MS,
                 next_retry_delay.take(),
             );
+
+            // For rate-limit delays specifically, enforce a retry cap so the
+            // user is not stuck waiting forever (issue #826).
+            let is_rate_limit_delay = next_retry_delay.is_none()
+                && delay > std::time::Duration::from_millis(RETRY_BASE_DELAY_MS * 4);
+            if is_rate_limit_delay {
+                rate_limit_retries += 1;
+                if rate_limit_retries > MAX_RATE_LIMIT_RETRIES {
+                    let _ = tx
+                        .send(Ok(StreamEvent::Error {
+                            message: format!(
+                                "Rate limit hit {} time(s); giving up after {} retries. \
+                                 Please wait before retrying.",
+                                rate_limit_retries, MAX_RATE_LIMIT_RETRIES
+                            ),
+                            retry_after_secs: None,
+                        }))
+                        .await;
+                    return;
+                }
+            }
+
             let _ = tx
                 .send(Ok(StreamEvent::ConnectionPhase {
                     phase: jcode_message_types::ConnectionPhase::Retrying {
@@ -1557,7 +1581,21 @@ async fn run_stream_with_retries(
                     },
                 }))
                 .await;
-            tokio::time::sleep(delay).await;
+            // Race the retry sleep against the stream receiver being dropped.
+            // When the user presses Stop, the agent stops reading from the
+            // receiver and drops it, which closes `tx`. Detecting that here
+            // makes Stop effective immediately during rate-limit waits without
+            // requiring any changes to the Provider trait or function
+            // signatures (issue #826).
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = tx.closed() => {
+                    jcode_base::logging::info(
+                        "Stream receiver closed during retry wait - stopping (issue #826)"
+                    );
+                    return;
+                }
+            }
             jcode_base::logging::info(&format!(
                 "Retrying Anthropic API request (attempt {}/{})",
                 attempt + 1,
