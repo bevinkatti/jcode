@@ -183,10 +183,24 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
                 app.schedule_pending_remote_network_wait("network probe still failing");
                 return true;
             }
+
             if matches!(app.status, ProcessingStatus::WaitingForNetwork { .. }) {
                 app.status = ProcessingStatus::Idle;
                 app.status_detail = None;
             }
+
+            if app.cancel_requested {
+                app.cancel_requested = false;
+                app.rate_limit_pending_message = None;
+                app.rate_limit_reset = None;
+
+                app.push_display_message(DisplayMessage::system(
+                    "Rate-limit retry cancelled.".to_string(),
+                ));
+
+                return true;
+            }
+
             let status = if pending.auto_retry {
                 format!(
                     "✓ Retrying continuation...{}",
@@ -207,6 +221,7 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
                 )
             };
             app.push_display_message(DisplayMessage::system(status));
+
             let _ = begin_remote_send(
                 app,
                 remote,
