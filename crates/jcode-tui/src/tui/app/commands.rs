@@ -836,12 +836,16 @@ pub(super) fn handle_cancel_command(app: &mut App, trimmed: &str) -> bool {
         return false;
     }
 
-    if app.is_processing {
+    if app.is_processing
+        || app.rate_limit_pending_message.is_some()
+        || app.rate_limit_reset.is_some()
+    {
         app.cancel_requested = true;
         app.interleave_message = None;
         app.interleave_images.clear();
         app.pending_soft_interrupts.clear();
         app.pending_soft_interrupt_requests.clear();
+
         if app.cancel_overnight_for_interrupt() {
             app.set_status_notice("Interrupting... Overnight cancelled");
         } else {
@@ -852,6 +856,7 @@ pub(super) fn handle_cancel_command(app: &mut App, trimmed: &str) -> bool {
             "Nothing to cancel: no prompt or operation is in progress.".to_string(),
         ));
     }
+
     true
 }
 
